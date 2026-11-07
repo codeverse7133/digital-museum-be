@@ -155,3 +155,21 @@ Upload a real file with `POST /api/v1/museums/:museumId/media/upload` using mult
 Link an artifact image/model with `POST /api/v1/museums/:museumId/artifacts/:artifactId/media` and `{\"mediaAssetId\":\"...\",\"role\":\"gallery\"}` (or `model3d`). For narration, create the transcript with `POST /api/v1/museums/:museumId/narrations`, upload an audio file with `mediaType=audio`, then attach it with `POST /api/v1/museums/:museumId/narrations/:narrationId/audio` and `{\"audioMediaId\":\"...\"}`.
 
 Automatic TTS is not configured; the generate-audio endpoint returns HTTP 501 until a provider/worker adapter is installed. For production, replace local storage with S3-compatible private storage, signed upload URLs, CDN, malware scanning and backup lifecycle.
+
+## Import hồ sơ mẫu: Trống đồng Đông Sơn
+
+Sau khi đã chạy migration và seed cơ sở dữ liệu nền, chạy:
+
+```bash
+npm run seed:dong-son
+```
+
+Script `src/database/seed-dong-son-drum.ts` là idempotent theo slug và nguồn URL. Script tạo/cập nhật:
+
+- Hồ sơ công khai `trong-dong-dong-son` tại Bảo tàng Lịch sử Quốc gia.
+- Nguồn tham khảo bài viết Bảo tàng Lịch sử Quốc gia ngày 30/07/2014.
+- Bộ sưu tập `trong-dong-va-van-hoa-dong-son`.
+- Triển lãm `trong-dong-dong-son-van-minh-thoi-dung-nuoc`.
+- Transcript tiếng Việt ở trạng thái ready, chưa có audio.
+
+Không tự tạo accession number, kích thước, ảnh, panorama, mô hình 3D hay provenance cá thể. Niên đại TK V TCN – TK I–III SCN được ghi rõ là niên đại khái quát của loại I Heger theo bài viết, không phải niên đại xác định của một cá thể.

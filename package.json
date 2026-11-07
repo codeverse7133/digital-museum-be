@@ -15,7 +15,8 @@
     "migration:revert": "typeorm-ts-node-commonjs migration:revert -d src/database/data-source.ts",
     "migration:generate": "typeorm-ts-node-commonjs migration:generate src/migrations/Generated -d src/database/data-source.ts",
     "seed:demo": "ts-node src/database/seed.ts",
-    "backend:lint": "npm --prefix backend run lint"
+    "backend:lint": "npm --prefix backend run lint",
+    "seed:dong-son": "ts-node src/database/seed-dong-son-drum.ts"
   },
   "dependencies": {
     "@nestjs/common": "^10.4.15",
@@ -58,7 +59,9 @@
     "eslint": "^8.57.1",
     "@typescript-eslint/parser": "^8.18.0",
     "@typescript-eslint/eslint-plugin": "^8.18.0",
-    "@types/multer": "^1.4.12"
+    "@types/multer": "^1.4.12",
+    "supertest": "^7.0.0",
+    "@types/supertest": "^6.0.2"
   },
   "jest": {
     "moduleFileExtensions": [

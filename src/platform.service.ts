@@ -5,8 +5,6 @@ import {
     UnauthorizedException,
     BadRequestException,
     NotImplementedException,
-    HttpException,
-    HttpStatus,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
@@ -16,7 +14,9 @@ import { createHash, randomBytes } from 'crypto';
 import { mkdir, writeFile } from 'fs/promises';
 import { extname, join, resolve, sep } from 'path';
 import { unlink } from 'fs/promises';
+import { assertEquirectangularRatio, readImageDimensions } from './media/image-dimensions';
 import { assertHotspotTarget, assertSingleNarrationTarget, transitionArtifactStatus } from './common/workflow';
+import { TtsService } from './narrations/tts.service';
 import {
     Artifact,
     ArtifactMedia,
@@ -37,7 +37,6 @@ import {
     User,
     VirtualTour,
 } from './entities';
-import Express from 'express';
 
 @Injectable()
 export class PlatformService {
@@ -45,6 +44,7 @@ export class PlatformService {
         private readonly db: DataSource,
         private readonly jwt: JwtService,
         private readonly config: ConfigService,
+        private readonly tts: TtsService,
     ) {}
     private repo(entity: any): Repository<any> {
         return this.db.getRepository(entity);
@@ -80,21 +80,14 @@ export class PlatformService {
         return { data: this.safeUser(saved) };
     }
     async login(input: { email: string; password: string }) {
-        try {
-            const user = await this.repo(User)
-                .createQueryBuilder('u')
-                .addSelect('u.passwordHash')
-                .where('u.email = :email', { email: input.email.toLowerCase() })
-                .getOne();
-            if (!user || user.status !== 'active' || !(await bcrypt.compare(input.password, user.passwordHash)))
-                throw new UnauthorizedException('AUTH_INVALID_CREDENTIALS');
-            return this.issueTokens(user);
-        } catch (error) {
-            if (error instanceof UnauthorizedException) {
-                throw error;
-            }
-            throw new HttpException(`An error occurred during login: ${error}`, HttpStatus.INTERNAL_SERVER_ERROR);
-        }
+        const user = await this.repo(User)
+            .createQueryBuilder('u')
+            .addSelect('u.passwordHash')
+            .where('u.email = :email', { email: input.email.toLowerCase() })
+            .getOne();
+        if (!user || user.status !== 'active' || !(await bcrypt.compare(input.password, user.passwordHash)))
+            throw new UnauthorizedException('AUTH_INVALID_CREDENTIALS');
+        return this.issueTokens(user);
     }
     private async issueTokens(user: User) {
         const accessToken = await this.jwt.signAsync(
@@ -287,7 +280,7 @@ export class PlatformService {
         const qb = this.repo(Artifact).createQueryBuilder('a').where('a.museum_id = :museumId', { museumId });
         if (query.keyword) qb.andWhere('(a.title ILIKE :kw OR a.accession_number ILIKE :kw OR a.summary ILIKE :kw)', { kw: `%${query.keyword}%` });
         if (query.status) qb.andWhere('a.status = :status', { status: query.status });
-        const [data, total] = await qb.orderBy('a.updated_at', 'DESC').skip(skip).take(limit).getManyAndCount();
+        const [data, total] = await qb.orderBy('a.updatedAt', 'DESC').skip(skip).take(limit).getManyAndCount();
         return this.paged(data, total, page, limit);
     }
 
@@ -301,7 +294,7 @@ export class PlatformService {
         if (query.keyword) qb.andWhere('(a.title ILIKE :kw OR a.summary ILIKE :kw OR a.description ILIKE :kw)', { kw: `%${query.keyword}%` });
         if (query.category) qb.andWhere('a.category = :category', { category: query.category });
         if (query.historicalPeriod) qb.andWhere('a.historical_period ILIKE :period', { period: `%${query.historicalPeriod}%` });
-        const [data, total] = await qb.orderBy('a.published_at', 'DESC').skip(skip).take(limit).getManyAndCount();
+        const [data, total] = await qb.orderBy('a.publishedAt', 'DESC').skip(skip).take(limit).getManyAndCount();
         return this.paged(data, total, page, limit);
     }
     async artifactBySlug(slug: string) {
@@ -436,13 +429,14 @@ export class PlatformService {
         });
         return { data: item };
     }
-    async publicCollections(museumId: string, query: any) {
+    async publicCollections(museumId: string | undefined, query: any) {
         const { page, limit, skip } = this.page(query);
         const qb = this.repo(Collection)
             .createQueryBuilder('c')
             .innerJoin('museums', 'm', 'm.id=c.museum_id')
-            .where('c.museum_id=:museumId AND c.status=:s AND m.status=:ms', { museumId, s: 'published', ms: 'active' });
-        const [data, total] = await qb.orderBy('c.published_at', 'DESC').skip(skip).take(limit).getManyAndCount();
+            .where('c.status=:s AND m.status=:ms', { s: 'published', ms: 'active' });
+        if (museumId) qb.andWhere('c.museum_id=:museumId', { museumId });
+        const [data, total] = await qb.orderBy('c.publishedAt', 'DESC').skip(skip).take(limit).getManyAndCount();
         return this.paged(data, total, page, limit);
     }
     async collectionBySlug(slug: string) {
@@ -522,6 +516,85 @@ export class PlatformService {
         return { data: { collectionId: id, artifactIds } };
     }
 
+    async listManagedCollections(museumId: string, query: any) {
+        const { page, limit, skip } = this.page(query);
+        const qb = this.repo(Collection).createQueryBuilder('c').where('c.museum_id = :museumId', { museumId });
+        if (query.keyword) qb.andWhere('(c.title ILIKE :kw OR c.summary ILIKE :kw)', { kw: `%${query.keyword}%` });
+        if (query.status) qb.andWhere('c.status = :status', { status: query.status });
+        const [data, total] = await qb.orderBy('c.updatedAt', 'DESC').skip(skip).take(limit).getManyAndCount();
+        return this.paged(data, total, page, limit);
+    }
+
+    async archiveCollection(museumId: string, id: string, actorId: string) {
+        const repo = this.repo(Collection);
+        const item = await repo.findOne({ where: { id, museumId } });
+        if (!item) throw new NotFoundException();
+        item.status = 'archived';
+        await repo.save(item);
+        await this.audit({ actorUserId: actorId, museumId, action: 'collection.archived', entityType: 'collection', entityId: id });
+        return { data: { archived: true } };
+    }
+
+    async listManagedExhibitions(museumId: string, query: any) {
+        const { page, limit, skip } = this.page(query);
+        const qb = this.repo(Exhibition).createQueryBuilder('e').where('e.museum_id = :museumId', { museumId });
+        if (query.keyword) qb.andWhere('(e.title ILIKE :kw OR e.summary ILIKE :kw)', { kw: `%${query.keyword}%` });
+        if (query.status) qb.andWhere('e.status = :status', { status: query.status });
+        const [data, total] = await qb.orderBy('e.updatedAt', 'DESC').skip(skip).take(limit).getManyAndCount();
+        return this.paged(data, total, page, limit);
+    }
+
+    async archiveExhibition(museumId: string, id: string, actorId: string) {
+        const repo = this.repo(Exhibition);
+        const item = await repo.findOne({ where: { id, museumId } });
+        if (!item) throw new NotFoundException();
+        item.status = 'archived';
+        await repo.save(item);
+        await this.audit({ actorUserId: actorId, museumId, action: 'exhibition.archived', entityType: 'exhibition', entityId: id });
+        return { data: { archived: true } };
+    }
+
+    async listManagedMuseums(userId: string, query: any) {
+        const { page, limit, skip } = this.page(query);
+        const qb = this.repo(Museum)
+            .createQueryBuilder('m')
+            .innerJoin('museum_memberships', 'mm', 'mm.museum_id=m.id')
+            .where('mm.user_id=:userId AND mm.status=:ms AND m.status!=:archived', { userId, ms: 'active', archived: 'archived' });
+        if (query.keyword) qb.andWhere('(m.name ILIKE :kw OR m.slug ILIKE :kw OR m.address ILIKE :kw)', { kw: `%${query.keyword}%` });
+        const [data, total] = await qb.orderBy('m.updatedAt', 'DESC').skip(skip).take(limit).getManyAndCount();
+        return this.paged(data, total, page, limit);
+    }
+
+    async updateTour(museumId: string, id: string, input: any, actorId: string) {
+        const repo = this.repo(VirtualTour);
+        const item = await repo.findOne({ where: { id, museumId } });
+        if (!item) throw new NotFoundException();
+        const before = { title: item.title, status: item.status };
+        Object.assign(item, input);
+        if (item.status === 'published') item.status = 'pending';
+        const saved = await repo.save(item);
+        await this.audit({
+            actorUserId: actorId || null,
+            museumId,
+            action: 'tour.updated',
+            entityType: 'virtual_tour',
+            entityId: id,
+            beforeData: before,
+            afterData: { title: saved.title, status: saved.status },
+        });
+        return { data: saved };
+    }
+
+    async archiveTour(museumId: string, id: string, actorId: string) {
+        const repo = this.repo(VirtualTour);
+        const item = await repo.findOne({ where: { id, museumId } });
+        if (!item) throw new NotFoundException();
+        item.status = 'archived';
+        await repo.save(item);
+        await this.audit({ actorUserId: actorId, museumId, action: 'tour.archived', entityType: 'virtual_tour', entityId: id });
+        return { data: { archived: true } };
+    }
+
     async workflowExhibition(museumId: string, id: string, action: 'submit' | 'publish', actorId: string) {
         const repo = this.repo(Exhibition);
         const item = await repo.findOne({ where: { id, museumId } });
@@ -550,7 +623,7 @@ export class PlatformService {
             .innerJoin('museums', 'm', 'm.id=e.museum_id')
             .where('e.status=:s AND m.status=:ms', { s: 'published', ms: 'active' });
         if (museumId) qb.andWhere('e.museum_id=:museumId', { museumId });
-        const [data, total] = await qb.orderBy('e.published_at', 'DESC').skip(skip).take(limit).getManyAndCount();
+        const [data, total] = await qb.orderBy('e.publishedAt', 'DESC').skip(skip).take(limit).getManyAndCount();
         return this.paged(data, total, page, limit);
     }
     async exhibitionBySlug(slug: string) {
@@ -651,7 +724,7 @@ export class PlatformService {
             image: ['image/jpeg', 'image/png', 'image/webp'],
             video: ['video/mp4', 'video/webm'],
             audio: ['audio/mpeg', 'audio/wav', 'audio/ogg'],
-            panorama: ['image/jpeg', 'image/webp'],
+            panorama: ['image/jpeg', 'image/png', 'image/webp'],
             model3d: ['model/gltf-binary', 'model/gltf+json'],
             document: ['application/pdf'],
         };
@@ -681,6 +754,15 @@ export class PlatformService {
                                     ? b.subarray(0, 4).toString() === '%PDF'
                                     : true;
         if (!signatureOk) throw new BadRequestException('MEDIA_FILE_SIGNATURE_INVALID');
+        const imageDimensions = mediaType === 'panorama' ? readImageDimensions(b, effectiveMime) : null;
+        if (mediaType === 'panorama') {
+            if (!imageDimensions) throw new BadRequestException('PANORAMA_DIMENSIONS_UNREADABLE');
+            try {
+                assertEquirectangularRatio(imageDimensions);
+            } catch (error) {
+                throw new BadRequestException((error as Error).message);
+            }
+        }
         const ext =
             extname(file.originalname)
                 .toLowerCase()
@@ -702,6 +784,11 @@ export class PlatformService {
                     mimeType: effectiveMime,
                     mediaType,
                     fileSize: String(file.size),
+                    width: imageDimensions?.width ?? null,
+                    height: imageDimensions?.height ?? null,
+                    metadata: imageDimensions
+                        ? { aspectRatio: Number((imageDimensions.width / imageDimensions.height).toFixed(5)), projection: 'equirectangular' }
+                        : null,
                     status: 'ready',
                 }),
             );
@@ -830,7 +917,7 @@ export class PlatformService {
             .innerJoin('museums', 'm', 'm.id=t.museum_id')
             .where('t.status=:s AND m.status=:ms', { s: 'published', ms: 'active' });
         if (museumId) qb.andWhere('t.museum_id=:museumId', { museumId });
-        const [data, total] = await qb.orderBy('t.published_at', 'DESC').skip(skip).take(limit).getManyAndCount();
+        const [data, total] = await qb.orderBy('t.publishedAt', 'DESC').skip(skip).take(limit).getManyAndCount();
         return this.paged(data, total, page, limit);
     }
     async tourBySlug(slug: string) {
@@ -893,19 +980,150 @@ export class PlatformService {
         await this.audit({ actorUserId: actorId, museumId, action: 'tour.created', entityType: 'virtual_tour', entityId: saved.id });
         return { data: saved };
     }
-    async createScene(museumId: string, tourId: string, input: any, actorId: string) {
+    async listManagedTours(museumId: string) {
+        const tours = await this.repo(VirtualTour).find({ where: { museumId }, order: { updatedAt: 'DESC' } });
+        return {
+            data: await Promise.all(
+                tours.map(async (tour) => ({
+                    ...tour,
+                    scenes: await this.repo(TourScene).find({ where: { tourId: tour.id }, order: { displayOrder: 'ASC' } }),
+                })),
+            ),
+        };
+    }
+    async listManagedTourScenes(museumId: string, tourId: string) {
         const tour = await this.repo(VirtualTour).findOne({ where: { id: tourId, museumId } });
         if (!tour) throw new NotFoundException();
-        for (const mediaId of [input.panoramaMediaId, input.thumbnailMediaId].filter(Boolean)) {
-            const media = await this.repo(MediaAsset).findOne({ where: { id: mediaId, status: 'ready' } });
-            if (!media || (media.museumId && media.museumId !== museumId))
-                throw new BadRequestException('Scene media must be ready and belong to this museum');
+        const scenes = await this.repo(TourScene).find({ where: { tourId }, order: { displayOrder: 'ASC' } });
+        return {
+            data: await Promise.all(
+                scenes.map(async (scene) => ({
+                    ...scene,
+                    hotspots: await this.repo(TourHotspot).find({ where: { sceneId: scene.id }, order: { displayOrder: 'ASC' } }),
+                })),
+            ),
+        };
+    }
+    async createScene(museumId: string, tourId: string, input: any, actorId: string) {
+        const runner = this.db.createQueryRunner();
+        await runner.connect();
+        await runner.startTransaction();
+        try {
+            const tour = await runner.manager
+                .getRepository(VirtualTour)
+                .createQueryBuilder('t')
+                .setLock('pessimistic_write')
+                .where('t.id=:tourId AND t.museum_id=:museumId', { tourId, museumId })
+                .getOne();
+            if (!tour) throw new NotFoundException();
+            for (const mediaId of [input.panoramaMediaId, input.thumbnailMediaId].filter(Boolean)) {
+                const media = await runner.manager.getRepository(MediaAsset).findOne({ where: { id: mediaId, status: 'ready' } });
+                if (!media || (media.museumId && media.museumId !== museumId))
+                    throw new BadRequestException('Scene media must be ready and belong to this museum');
+            }
+            const sceneRepo = runner.manager.getRepository(TourScene);
+            const isStartScene = Boolean(input.isStartScene);
+            // Clear the existing start scene BEFORE inserting the new one; the partial unique index is immediate.
+            if (isStartScene) await sceneRepo.update({ tourId }, { isStartScene: false });
+            const saved: any = await sceneRepo.save(sceneRepo.create({ ...input, isStartScene, tourId }));
+            await runner.commitTransaction();
+            await this.audit({ actorUserId: actorId, museumId, action: 'tour.scene_created', entityType: 'tour_scene', entityId: saved.id });
+            return { data: saved };
+        } catch (error) {
+            if (runner.isTransactionActive) await runner.rollbackTransaction();
+            throw error;
+        } finally {
+            await runner.release();
         }
-        const saved = await this.repo(TourScene).save(this.repo(TourScene).create({ ...input, tourId }));
-        if (saved.isStartScene) await this.repo(TourScene).update({ tourId }, { isStartScene: false });
-        if (saved.isStartScene) await this.repo(TourScene).update(saved.id, { isStartScene: true });
-        await this.audit({ actorUserId: actorId, museumId, action: 'tour.scene_created', entityType: 'tour_scene', entityId: saved.id });
+    }
+    async updateScene(museumId: string, tourId: string, sceneId: string, input: any, actorId: string) {
+        const runner = this.db.createQueryRunner();
+        await runner.connect();
+        await runner.startTransaction();
+        try {
+            const tour = await runner.manager
+                .getRepository(VirtualTour)
+                .createQueryBuilder('t')
+                .setLock('pessimistic_write')
+                .where('t.id=:tourId AND t.museum_id=:museumId', { tourId, museumId })
+                .getOne();
+            const repo = runner.manager.getRepository(TourScene);
+            const scene = await repo.findOne({ where: { id: sceneId, tourId } });
+            if (!tour || !scene) throw new NotFoundException();
+            for (const mediaId of [input.panoramaMediaId, input.thumbnailMediaId].filter(Boolean)) {
+                const media = await runner.manager.getRepository(MediaAsset).findOne({ where: { id: mediaId, status: 'ready' } });
+                if (!media || (media.museumId && media.museumId !== museumId))
+                    throw new BadRequestException('Scene media must be ready and belong to this museum');
+            }
+            if (input.isStartScene === true) await repo.update({ tourId }, { isStartScene: false });
+            Object.assign(scene, input);
+            const saved = await repo.save(scene);
+            await runner.commitTransaction();
+            await this.audit({ actorUserId: actorId, museumId, action: 'tour.scene_updated', entityType: 'tour_scene', entityId: sceneId });
+            return { data: saved };
+        } catch (error) {
+            if (runner.isTransactionActive) await runner.rollbackTransaction();
+            throw error;
+        } finally {
+            await runner.release();
+        }
+    }
+    async deleteScene(museumId: string, tourId: string, sceneId: string, actorId: string) {
+        const tour = await this.repo(VirtualTour).findOne({ where: { id: tourId, museumId } });
+        const scene = await this.repo(TourScene).findOne({ where: { id: sceneId, tourId } });
+        if (!tour || !scene) throw new NotFoundException();
+        const references = await this.repo(TourHotspot).count({ where: { targetSceneId: sceneId } });
+        if (references) throw new BadRequestException('Scene is targeted by one or more hotspots; remove those links first');
+        const wasStart = scene.isStartScene;
+        await this.db.transaction(async (manager) => {
+            await manager.getRepository(TourHotspot).delete({ sceneId });
+            await manager.getRepository(TourScene).delete({ id: sceneId, tourId });
+            if (wasStart) {
+                const next = await manager.getRepository(TourScene).findOne({ where: { tourId }, order: { displayOrder: 'ASC' } });
+                if (next) await manager.getRepository(TourScene).update({ id: next.id }, { isStartScene: true });
+            }
+        });
+        await this.audit({ actorUserId: actorId, museumId, action: 'tour.scene_deleted', entityType: 'tour_scene', entityId: sceneId });
+        return { data: { deleted: true, id: sceneId } };
+    }
+    async updateHotspot(museumId: string, tourId: string, sceneId: string, hotspotId: string, input: any, actorId: string) {
+        const tour = await this.repo(VirtualTour).findOne({ where: { id: tourId, museumId } });
+        const scene = await this.repo(TourScene).findOne({ where: { id: sceneId, tourId } });
+        const repo = this.repo(TourHotspot);
+        const item = await repo.findOne({ where: { id: hotspotId, sceneId } });
+        if (!tour || !scene || !item) throw new NotFoundException();
+        const next = { ...item, ...input };
+        if (next.type === 'scene') {
+            next.targetArtifactId = null;
+            next.infoText = null;
+        } else if (next.type === 'artifact') {
+            next.targetSceneId = null;
+            next.infoText = null;
+        } else if (next.type === 'info') {
+            next.targetSceneId = null;
+            next.targetArtifactId = null;
+        }
+        try {
+            assertHotspotTarget(next.type, next.targetSceneId, next.targetArtifactId, next.infoText);
+        } catch (error) {
+            throw new BadRequestException((error as Error).message);
+        }
+        if (next.type === 'scene' && !(await this.repo(TourScene).findOne({ where: { id: next.targetSceneId, tourId } })))
+            throw new BadRequestException('Target scene must belong to the same tour');
+        if (next.type === 'artifact' && !(await this.repo(Artifact).findOne({ where: { id: next.targetArtifactId, museumId } })))
+            throw new BadRequestException('Target artifact must belong to the same museum');
+        const saved = await repo.save(Object.assign(item, next));
+        await this.audit({ actorUserId: actorId, museumId, action: 'tour.hotspot_updated', entityType: 'tour_hotspot', entityId: hotspotId });
         return { data: saved };
+    }
+    async deleteHotspot(museumId: string, tourId: string, sceneId: string, hotspotId: string, actorId: string) {
+        const tour = await this.repo(VirtualTour).findOne({ where: { id: tourId, museumId } });
+        const scene = await this.repo(TourScene).findOne({ where: { id: sceneId, tourId } });
+        const item = await this.repo(TourHotspot).findOne({ where: { id: hotspotId, sceneId } });
+        if (!tour || !scene || !item) throw new NotFoundException();
+        await this.repo(TourHotspot).delete({ id: hotspotId, sceneId });
+        await this.audit({ actorUserId: actorId, museumId, action: 'tour.hotspot_deleted', entityType: 'tour_hotspot', entityId: hotspotId });
+        return { data: { deleted: true, id: hotspotId } };
     }
     async createHotspot(museumId: string, tourId: string, sceneId: string, input: any, actorId: string) {
         try {
@@ -1002,12 +1220,8 @@ export class PlatformService {
         await this.audit({ actorUserId: actorId, museumId, action: 'narration.created', entityType: 'narration', entityId: saved.id });
         return { data: saved };
     }
-    async requestTts(museumId: string, id: string, actorId: string) {
-        const narration = await this.repo(Narration).findOne({ where: { id, museumId } });
-        if (!narration) throw new NotFoundException();
-        throw new NotImplementedException(
-            'TTS_PROVIDER_NOT_CONFIGURED: upload a licensed narration audio file and attach it to this transcript, or configure a TTS provider adapter.',
-        );
+    async requestTts(museumId: string, id: string, _actorId: string) {
+        return this.tts.enqueue(museumId, id);
     }
     async listNarrationsForArtifact(artifactId: string) {
         const artifact = await this.repo(Artifact)
@@ -1016,10 +1230,16 @@ export class PlatformService {
             .where('a.id=:id AND a.status=:s AND m.status=:ms', { id: artifactId, s: 'published', ms: 'active' })
             .getOne();
         if (!artifact) throw new NotFoundException();
-        const rows = await this.repo(Narration).find({ where: { artifactId, status: 'ready' } });
+        const rows = await this.repo(Narration).find({ where: { artifactId }, order: { createdAt: 'ASC' } });
         const mediaIds = rows.map((n) => n.audioMediaId).filter(Boolean);
         const media = mediaIds.length ? await this.repo(MediaAsset).find({ where: mediaIds.map((id) => ({ id, status: 'ready' })) }) : [];
-        return { data: rows.map((n) => ({ ...n, audioMedia: media.find((m) => m.id === n.audioMediaId) || null })) };
+        return {
+            data: rows.map((n) => ({
+                ...n,
+                audioMedia: n.status === 'ready' ? media.find((m) => m.id === n.audioMediaId) || null : null,
+                transcript: n.textContent,
+            })),
+        };
     }
 
     async addFavorite(userId: string, artifactId: string) {

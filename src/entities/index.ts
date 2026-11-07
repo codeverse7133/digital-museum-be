@@ -202,9 +202,9 @@ export class Narration extends TimestampedEntity {
     @Column({ name: 'museum_id', type: 'uuid' }) museumId: string;
     @Column({ name: 'artifact_id', type: 'uuid', nullable: true }) artifactId: string | null;
     @Column({ name: 'scene_id', type: 'uuid', nullable: true }) sceneId: string | null;
-    @Column({ length: 200, nullable: true, type: 'varchar' }) title: string | null;
+    @Column({ type: 'varchar', length: 200, nullable: true }) title: string | null;
     @Column({ name: 'text_content', type: 'text' }) textContent: string;
-    @Column({ length: 15, default: 'vi-VN', type: 'varchar' }) language: string;
+    @Column({ length: 15, default: 'vi-VN' }) language: string;
     @Column({ name: 'tts_provider', length: 80, nullable: true, type: 'varchar' }) ttsProvider: string | null;
     @Column({ name: 'voice_id', length: 120, nullable: true, type: 'varchar' }) voiceId: string | null;
     @Column({ name: 'speaking_rate', type: 'numeric', precision: 4, scale: 2, default: 1 }) speakingRate: string;
@@ -220,9 +220,9 @@ export class Narration extends TimestampedEntity {
 export class ContentSource {
     @PrimaryGeneratedColumn('uuid') id: string;
     @Column({ name: 'artifact_id', type: 'uuid' }) artifactId: string;
-    @Column({ length: 200, nullable: true, type: 'varchar' }) title: string;
-    @Column({ length: 200, nullable: true, type: 'varchar' }) creator: string | null;
-    @Column({ length: 200, nullable: true, type: 'varchar' }) publisher: string | null;
+    @Column({ length: 300 }) title: string;
+    @Column({ type: 'varchar', length: 200, nullable: true }) creator: string | null;
+    @Column({ type: 'varchar', length: 200, nullable: true }) publisher: string | null;
     @Column({ name: 'source_url', type: 'text', nullable: true }) sourceUrl: string | null;
     @Column({ name: 'publication_date', type: 'date', nullable: true }) publicationDate: string | null;
     @Column({ name: 'accessed_at', type: 'date', nullable: true }) accessedAt: string | null;
