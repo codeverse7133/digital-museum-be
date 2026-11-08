@@ -13,7 +13,7 @@ async function bootstrap() {
         .get<string>('FRONTEND_URLS', 'http://localhost:3000')
         .split(',')
         .map((url) => url.trim());
-    const port = configService.get<number>('APP_PORT', 8080);
+    const port = configService.get<number>('PORT', 8000);
 
     // Set global prefix
     app.setGlobalPrefix('api/v1');

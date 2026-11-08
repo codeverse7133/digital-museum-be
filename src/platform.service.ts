@@ -315,7 +315,7 @@ export class PlatformService {
         if (!artifact) throw new NotFoundException();
         const [links, narrations, sources] = await Promise.all([
             this.repo(ArtifactMedia).find({ where: { artifactId: id }, order: { displayOrder: 'ASC' } }),
-            this.repo(Narration).find({ where: { artifactId: id, status: 'ready' } }),
+            this.repo(Narration).find({ where: { artifactId: id }, order: { createdAt: 'ASC' } }),
             this.repo(ContentSource).find({ where: { artifactId: id } }),
         ]);
         const mediaIds = [...links.map((x) => x.mediaAssetId), ...narrations.map((x) => x.audioMediaId).filter(Boolean)];
@@ -328,7 +328,7 @@ export class PlatformService {
                 media: links
                     .map((link) => ({ ...link, asset: media.find((m) => m.id === link.mediaAssetId) }))
                     .filter((x) => x.asset?.status === 'ready'),
-                narrations: narrations.map((n) => ({ ...n, audioMedia: media.find((m) => m.id === n.audioMediaId) || null })),
+                narrations: narrations.map((n) => ({ ...n, audioMedia: media.find((m) => m.id === n.audioMediaId && m.status === 'ready') || null })),
                 sources,
             },
         };
@@ -714,12 +714,37 @@ export class PlatformService {
         const max = mediaType === 'panorama' || mediaType === 'model3d' ? 250 * 1024 * 1024 : 50 * 1024 * 1024;
         if (file.size > max) throw new BadRequestException('MEDIA_SIZE_EXCEEDED');
         const b = file.buffer;
-        const effectiveMime =
+        let effectiveMime =
             mediaType === 'model3d' && file.mimetype === 'application/octet-stream' && b.subarray(0, 4).toString() === 'glTF'
                 ? 'model/gltf-binary'
                 : mediaType === 'model3d' && file.mimetype === 'application/json'
                   ? 'model/gltf+json'
                   : file.mimetype;
+        if (mediaType === 'audio') {
+            const audioFileExtension = extname(file.originalname).toLowerCase();
+            if (!effectiveMime || effectiveMime === 'application/octet-stream') {
+                effectiveMime =
+                    audioFileExtension === '.mp3'
+                        ? 'audio/mpeg'
+                        : audioFileExtension === '.wav'
+                          ? 'audio/wav'
+                          : ['.ogg', '.oga'].includes(audioFileExtension)
+                            ? 'audio/ogg'
+                            : effectiveMime;
+            }
+            // Browsers/OSes report several aliases for the same audio container.
+            effectiveMime =
+                {
+                    'audio/mp3': 'audio/mpeg',
+                    'audio/x-mpeg': 'audio/mpeg',
+                    'audio/x-mp3': 'audio/mpeg',
+                    'audio/wave': 'audio/wav',
+                    'audio/x-wav': 'audio/wav',
+                    'audio/vnd.wave': 'audio/wav',
+                    'audio/x-ogg': 'audio/ogg',
+                    'application/ogg': 'audio/ogg',
+                }[effectiveMime] || effectiveMime;
+        }
         const allowed: Record<string, string[]> = {
             image: ['image/jpeg', 'image/png', 'image/webp'],
             video: ['video/mp4', 'video/webm'],
@@ -831,6 +856,25 @@ export class PlatformService {
             entityType: 'narration',
             entityId: id,
             afterData: { audioMediaId },
+        });
+        return { data: saved };
+    }
+    async detachNarrationAudio(museumId: string, id: string, actorId: string) {
+        const narration = await this.repo(Narration).findOne({ where: { id, museumId } });
+        if (!narration) throw new NotFoundException();
+        const previousAudioMediaId = narration.audioMediaId;
+        narration.audioMediaId = null;
+        narration.ttsProvider = null;
+        narration.status = 'draft';
+        narration.errorMessage = null;
+        const saved = await this.repo(Narration).save(narration);
+        await this.audit({
+            actorUserId: actorId,
+            museumId,
+            action: 'narration.audio_detached',
+            entityType: 'narration',
+            entityId: id,
+            beforeData: { audioMediaId: previousAudioMediaId },
         });
         return { data: saved };
     }
@@ -1178,6 +1222,18 @@ export class PlatformService {
         return { data: tour };
     }
 
+    private narrationHash(input: { textContent: string; language?: string | null; voiceId?: string | null; speakingRate?: number | string | null }) {
+        return createHash('sha256')
+            .update(
+                JSON.stringify({
+                    text: input.textContent,
+                    language: input.language || 'vi-VN',
+                    voice: input.voiceId || null,
+                    rate: Number(input.speakingRate || 1),
+                }),
+            )
+            .digest('hex');
+    }
     async createNarration(museumId: string, input: any, actorId: string) {
         try {
             assertSingleNarrationTarget(input.artifactId, input.sceneId);
@@ -1196,16 +1252,7 @@ export class PlatformService {
                 .getOne();
             if (!s) throw new BadRequestException('Scene must belong to this museum');
         }
-        const textHash = createHash('sha256')
-            .update(
-                JSON.stringify({
-                    text: input.textContent,
-                    language: input.language || 'vi-VN',
-                    voice: input.voiceId || null,
-                    rate: input.speakingRate || 1,
-                }),
-            )
-            .digest('hex');
+        const textHash = this.narrationHash(input);
         const saved = await this.repo(Narration).save(
             this.repo(Narration).create({
                 ...input,
@@ -1219,6 +1266,80 @@ export class PlatformService {
         );
         await this.audit({ actorUserId: actorId, museumId, action: 'narration.created', entityType: 'narration', entityId: saved.id });
         return { data: saved };
+    }
+    async listMuseumNarrations(museumId: string, artifactId?: string) {
+        const rows = await this.repo(Narration).find({
+            where: artifactId ? { museumId, artifactId } : { museumId },
+            order: { createdAt: 'ASC' },
+        });
+        const mediaIds = rows.map((n) => n.audioMediaId).filter(Boolean);
+        const media = mediaIds.length ? await this.repo(MediaAsset).find({ where: mediaIds.map((id) => ({ id, status: 'ready' })) }) : [];
+        return { data: rows.map((n) => ({ ...n, audioMedia: media.find((m) => m.id === n.audioMediaId) || null })) };
+    }
+    async updateNarration(museumId: string, id: string, input: any, actorId: string) {
+        const repo = this.repo(Narration);
+        const narration = await repo.findOne({ where: { id, museumId } });
+        if (!narration) throw new NotFoundException();
+        const before = {
+            title: narration.title,
+            textContent: narration.textContent,
+            language: narration.language,
+            status: narration.status,
+            audioMediaId: narration.audioMediaId,
+        };
+        const nextText = input.textContent !== undefined ? input.textContent : narration.textContent;
+        const nextLanguage = input.language !== undefined ? input.language || 'vi-VN' : narration.language;
+        const nextVoice = input.voiceId !== undefined ? input.voiceId || null : narration.voiceId;
+        const nextRate = input.speakingRate !== undefined ? Number(input.speakingRate) : Number(narration.speakingRate);
+        const contentChanged =
+            nextText !== narration.textContent ||
+            nextLanguage !== narration.language ||
+            nextVoice !== (narration.voiceId || null) ||
+            nextRate !== Number(narration.speakingRate);
+        if (input.title !== undefined) narration.title = input.title;
+        narration.textContent = nextText;
+        narration.language = nextLanguage;
+        narration.voiceId = nextVoice;
+        narration.speakingRate = String(nextRate);
+        if (contentChanged) {
+            // Audio generated from the previous transcript is no longer valid.
+            narration.audioMediaId = null;
+            narration.ttsProvider = null;
+            narration.status = 'draft';
+            narration.errorMessage = null;
+            narration.textHash = this.narrationHash(narration);
+        }
+        const saved = await repo.save(narration);
+        await this.audit({
+            actorUserId: actorId,
+            museumId,
+            action: 'narration.updated',
+            entityType: 'narration',
+            entityId: id,
+            beforeData: before,
+            afterData: {
+                title: saved.title,
+                textContent: saved.textContent,
+                language: saved.language,
+                status: saved.status,
+                audioMediaId: saved.audioMediaId,
+            },
+        });
+        return { data: saved };
+    }
+    async deleteNarration(museumId: string, id: string, actorId: string) {
+        const narration = await this.repo(Narration).findOne({ where: { id, museumId } });
+        if (!narration) throw new NotFoundException();
+        await this.repo(Narration).delete({ id, museumId });
+        await this.audit({
+            actorUserId: actorId,
+            museumId,
+            action: 'narration.deleted',
+            entityType: 'narration',
+            entityId: id,
+            beforeData: { title: narration.title, textContent: narration.textContent, audioMediaId: narration.audioMediaId },
+        });
+        return { data: { id } };
     }
     async requestTts(museumId: string, id: string, _actorId: string) {
         return this.tts.enqueue(museumId, id);
@@ -1236,7 +1357,7 @@ export class PlatformService {
         return {
             data: rows.map((n) => ({
                 ...n,
-                audioMedia: n.status === 'ready' ? media.find((m) => m.id === n.audioMediaId) || null : null,
+                audioMedia: media.find((m) => m.id === n.audioMediaId) || null,
                 transcript: n.textContent,
             })),
         };

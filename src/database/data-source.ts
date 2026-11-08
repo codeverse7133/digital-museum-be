@@ -6,12 +6,12 @@ import { InitialSchema1700000000000 } from '../migrations/1700000000000-InitialS
 config();
 
 export const AppDataSource = new DataSource({
-  type: 'postgres',
-  url: process.env.DATABASE_URL,
-  ssl: process.env.DB_SSL === 'true' ? { rejectUnauthorized: false } : false,
-  entities: ENTITIES,
-  migrations: [InitialSchema1700000000000],
-  synchronize: false,
-  migrationsRun: false,
-  logging: process.env.NODE_ENV === 'development' ? ['error', 'warn'] : ['error'],
+    type: 'postgres',
+    url: process.env.DATABASE_URL,
+    ssl: process.env.DB_SSL === 'true' ? { rejectUnauthorized: false } : false,
+    entities: ENTITIES,
+    migrations: [InitialSchema1700000000000],
+    synchronize: false,
+    migrationsRun: false,
+    logging: process.env.NODE_ENV === 'development' ? ['error', 'warn'] : ['error'],
 });

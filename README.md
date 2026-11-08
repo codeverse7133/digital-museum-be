@@ -114,6 +114,8 @@ All routes are prefixed by `/api/v1`. Public routes return only published conten
 | POST | `/museums/:museumId/tours/:tourId/submit` | Editor/Admin |
 | POST | `/museums/:museumId/tours/:tourId/publish` | Museum Admin; requires pending tour |
 | GET/POST | `/artifacts/:artifactId/narrations`, `/museums/:museumId/narrations` | Public / Editor/Admin |
+| GET/PATCH/DELETE | `/museums/:museumId/narrations?artifactId=...`, `/museums/:museumId/narrations/:id` | Editor/Admin |
+| POST/DELETE | `/museums/:museumId/narrations/:id/audio` | Editor/Admin |
 | POST | `/museums/:museumId/narrations/:id/generate-audio` | Editor/Admin |
 | GET/POST/DELETE | `/users/me/favorites[/:artifactId]` | Authenticated |
 | GET | `/search?q=...` | Public |
@@ -152,9 +154,9 @@ Run migration and seed against a local PostgreSQL instance before API smoke test
 
 Upload a real file with `POST /api/v1/museums/:museumId/media/upload` using multipart fields `file` and `mediaType`. Supported `mediaType`: `image`, `video`, `audio`, `panorama`, `model3d`, `document`. Local files are stored under `MEDIA_STORAGE_DIR` (default `uploads`) and served only after being linked to published content.
 
-Link an artifact image/model with `POST /api/v1/museums/:museumId/artifacts/:artifactId/media` and `{\"mediaAssetId\":\"...\",\"role\":\"gallery\"}` (or `model3d`). For narration, create the transcript with `POST /api/v1/museums/:museumId/narrations`, upload an audio file with `mediaType=audio`, then attach it with `POST /api/v1/museums/:museumId/narrations/:narrationId/audio` and `{\"audioMediaId\":\"...\"}`.
+Link an artifact image/model with `POST /api/v1/museums/:museumId/artifacts/:artifactId/media` and `{\"mediaAssetId\":\"...\",\"role\":\"gallery\"}` (or `model3d`). For narration, create the transcript with `POST /api/v1/museums/:museumId/narrations` (audio is optional), upload an audio file with `mediaType=audio`, then attach it with `POST /api/v1/museums/:museumId/narrations/:narrationId/audio` and `{\"audioMediaId\":\"...\"}`. A narration can also be edited with `PATCH /api/v1/museums/:museumId/narrations/:narrationId`; changing the transcript detaches the previous audio so stale audio is not served.
 
-Automatic TTS is not configured; the generate-audio endpoint returns HTTP 501 until a provider/worker adapter is installed. For production, replace local storage with S3-compatible private storage, signed upload URLs, CDN, malware scanning and backup lifecycle.
+TTS audio is generated through `POST /api/v1/museums/:museumId/narrations/:id/generate-audio` when `TTS_PROVIDER=google-cloud` and `GOOGLE_CLOUD_TTS_API_KEY` are configured. Without a key the narration ends as `failed` but its transcript remains public, and the public artifact page can read it aloud with the browser SpeechSynthesis fallback. For production, replace local storage with S3-compatible private storage, signed upload URLs, CDN, malware scanning and backup lifecycle.
 
 ## Import hồ sơ mẫu: Trống đồng Đông Sơn
 
